@@ -1,6 +1,7 @@
 //// WebSocket protocol handling (NIP-01, NIP-09, NIP-40, NIP-42, NIP-45,
 //// NIP-59, NIP-70).
 
+import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
@@ -13,6 +14,7 @@ import gleam/result
 import gleam/set
 import gleam/string
 import gleam/time/timestamp
+import logging
 import mist
 import nostr_relay/auth
 import nostr_relay/config
@@ -37,7 +39,64 @@ pub type State {
     host: String,
     /// Pubkeys this connection has authenticated as.
     authed: List(String),
+    /// Client address, for logs.
+    ip: String,
   )
+}
+
+/// Longest part of a received message written to the log, in bytes.
+const max_logged_message = 1024
+
+/// Client address from the forwarding headers (`CF-Connecting-IP`, then the
+/// first `X-Forwarded-For` entry, then `X-Real-IP`), falling back to the
+/// socket peer. Header names must be lowercase, as mist delivers them.
+pub fn client_ip(headers: List(#(String, String)), peer: String) -> String {
+  let header = fn(name) {
+    list.key_find(headers, name)
+    |> result.map(fn(v) {
+      string.split(v, ",") |> list.first |> result.unwrap("") |> string.trim
+    })
+    |> result.try(fn(v) {
+      case v {
+        "" -> Error(Nil)
+        _ -> Ok(v)
+      }
+    })
+  }
+  header("cf-connecting-ip")
+  |> result.lazy_or(fn() { header("x-forwarded-for") })
+  |> result.lazy_or(fn() { header("x-real-ip") })
+  |> result.unwrap(peer)
+}
+
+/// Cut `text` to at most `max` bytes without splitting a UTF-8 sequence,
+/// appending "..." when anything was dropped.
+pub fn truncate(text: String, max: Int) -> String {
+  case string.byte_size(text) > max {
+    False -> text
+    True -> cut_utf8(<<text:utf8>>, max) <> "..."
+  }
+}
+
+fn cut_utf8(bits: BitArray, len: Int) -> String {
+  case len <= 0 {
+    True -> ""
+    False ->
+      case bit_array.slice(bits, 0, len) |> result.try(bit_array.to_string) {
+        Ok(s) -> s
+        Error(Nil) -> cut_utf8(bits, len - 1)
+      }
+  }
+}
+
+fn log(state: State, msg: String) -> Nil {
+  logging.log(logging.Info, "[" <> state.ip <> "] " <> msg)
+}
+
+/// Send a rejection (NOTICE, CLOSED or a failed OK) and log it.
+fn reject(state: State, conn: mist.WebsocketConnection, text: String) -> Nil {
+  log(state, "Sent: " <> text)
+  send(conn, text)
 }
 
 pub fn now() -> Int {
@@ -49,6 +108,7 @@ pub fn now() -> Int {
 pub fn on_init(
   ctx: Context,
   host: String,
+  ip: String,
   conn: mist.WebsocketConnection,
 ) -> #(State, option.Option(process.Selector(Event))) {
   let inbox = process.new_subject()
@@ -56,14 +116,15 @@ pub fn on_init(
   let selector = process.new_selector() |> process.select(inbox)
   let challenge = auth.challenge()
   send(conn, "[\"AUTH\"," <> json_util.quote(challenge) <> "]")
-  #(
-    State(inbox:, subs: dict.new(), challenge:, host:, authed: []),
-    Some(selector),
-  )
+  let state =
+    State(inbox:, subs: dict.new(), challenge:, host:, authed: [], ip:)
+  log(state, "connected")
+  #(state, Some(selector))
 }
 
 pub fn on_close(ctx: Context, state: State) -> Nil {
   process.send(ctx.hub, hub.Unregister(state.inbox))
+  log(state, "disconnected")
 }
 
 pub fn handle(
@@ -75,7 +136,7 @@ pub fn handle(
   case msg {
     mist.Text(text) -> mist.continue(handle_text(ctx, state, text, conn))
     mist.Binary(_) -> {
-      send(conn, notice("error: binary messages are not supported"))
+      reject(state, conn, notice("error: binary messages are not supported"))
       mist.continue(state)
     }
     mist.Custom(ev) -> {
@@ -138,15 +199,20 @@ fn handle_text(
   text: String,
   conn: mist.WebsocketConnection,
 ) -> State {
+  log(state, "Received: " <> truncate(text, max_logged_message))
   case string.byte_size(text) > config.max_message_length {
     True -> {
-      send(conn, notice("error: message too large"))
+      reject(state, conn, notice("error: message too large"))
       state
     }
     False ->
       case json.parse(text, decode.list(decode.dynamic)) {
         Error(_) -> {
-          send(conn, notice("error: invalid message, expected a JSON array"))
+          reject(
+            state,
+            conn,
+            notice("error: invalid message, expected a JSON array"),
+          )
           state
         }
         Ok([cmd, ..args]) ->
@@ -170,19 +236,20 @@ fn handle_text(
                 State(..state, subs: dict.delete(state.subs, sub_id))
               })
             Ok(other), _ -> {
-              send(
+              reject(
+                state,
                 conn,
                 notice("error: unknown or malformed command: " <> other),
               )
               state
             }
             Error(_), _ -> {
-              send(conn, notice("error: invalid command"))
+              reject(state, conn, notice("error: invalid command"))
               state
             }
           }
         Ok([]) -> {
-          send(conn, notice("error: empty message"))
+          reject(state, conn, notice("error: empty message"))
           state
         }
       }
@@ -200,12 +267,12 @@ fn with_sub_id(
       case id != "" && string.byte_size(id) <= 64 {
         True -> next(id)
         False -> {
-          send(conn, closed(id, "error: invalid subscription id"))
+          reject(state, conn, closed(id, "error: invalid subscription id"))
           state
         }
       }
     Error(_) -> {
-      send(conn, notice("error: subscription id must be a string"))
+      reject(state, conn, notice("error: subscription id must be a string"))
       state
     }
   }
@@ -236,11 +303,11 @@ fn handle_req(
     && dict.size(state.subs) >= config.max_subscriptions
   case parse_filters(raw_filters), too_many {
     Error(msg), _ -> {
-      send(conn, closed(sub_id, msg))
+      reject(state, conn, closed(sub_id, msg))
       State(..state, subs: dict.delete(state.subs, sub_id))
     }
     Ok(_), True -> {
-      send(conn, closed(sub_id, "error: too many subscriptions"))
+      reject(state, conn, closed(sub_id, "error: too many subscriptions"))
       state
     }
     Ok(filters), False -> {
@@ -278,7 +345,7 @@ fn handle_req(
           State(..state, subs: dict.insert(state.subs, sub_id, filters))
         }
         Error(msg) -> {
-          send(conn, closed(sub_id, msg))
+          reject(state, conn, closed(sub_id, msg))
           State(..state, subs: dict.delete(state.subs, sub_id))
         }
       }
@@ -306,7 +373,7 @@ fn handle_count(
           <> int.to_string(n)
           <> "}]",
       )
-    Error(msg) -> send(conn, closed(sub_id, msg))
+    Error(msg) -> reject(state, conn, closed(sub_id, msg))
   }
 }
 
@@ -319,7 +386,7 @@ fn handle_auth(
     Error(Nil) -> {
       let id =
         decode.run(data, decode.at(["id"], decode.string)) |> result.unwrap("")
-      send(conn, ok(id, False, "invalid: malformed auth event"))
+      reject(state, conn, ok(id, False, "invalid: malformed auth event"))
       state
     }
     Ok(ev) ->
@@ -332,7 +399,7 @@ fn handle_auth(
           }
         }
         Error(msg) -> {
-          send(conn, ok(ev.id, False, msg))
+          reject(state, conn, ok(ev.id, False, msg))
           state
         }
       }
@@ -349,12 +416,12 @@ fn handle_event(
     Error(Nil) -> {
       let id =
         decode.run(data, decode.at(["id"], decode.string)) |> result.unwrap("")
-      send(conn, ok(id, False, "invalid: malformed event"))
+      reject(state, conn, ok(id, False, "invalid: malformed event"))
     }
     Ok(ev) ->
       case accept(ctx, state, ev) {
         Ok(msg) -> send(conn, ok(ev.id, True, msg))
-        Error(msg) -> send(conn, ok(ev.id, False, msg))
+        Error(msg) -> reject(state, conn, ok(ev.id, False, msg))
       }
   }
 }

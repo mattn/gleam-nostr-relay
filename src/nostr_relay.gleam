@@ -73,7 +73,7 @@ fn handle_request(
     True, _ ->
       mist.websocket(
         request: without_deflate(req),
-        on_init: relay.on_init(ctx, relay_host(cfg, req), _),
+        on_init: relay.on_init(ctx, relay_host(cfg, req), client_ip(req), _),
         on_close: relay.on_close(ctx, _),
         handler: fn(state, msg, conn) { relay.handle(ctx, state, msg, conn) },
       )
@@ -96,6 +96,16 @@ fn relay_host(cfg: Config, req: Request(Connection)) -> String {
       |> auth.relay_host
     url -> auth.relay_host(url)
   }
+}
+
+/// Client address for logs. The relay sits behind Cloudflare Tunnel, so the
+/// socket peer is the proxy; prefer the forwarding headers.
+fn client_ip(req: Request(Connection)) -> String {
+  let peer =
+    mist.get_connection_info(req.body)
+    |> result.map(fn(info) { mist.ip_address_to_string(info.ip_address) })
+    |> result.unwrap("unknown")
+  relay.client_ip(req.headers, peer)
 }
 
 /// Do not negotiate permessage-deflate: gramps (used by mist) inflates each

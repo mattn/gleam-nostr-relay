@@ -6,6 +6,7 @@ import gleeunit
 import nostr_relay/event.{type Event, Event}
 import nostr_relay/filter
 import nostr_relay/json_util
+import nostr_relay/relay
 
 pub fn main() -> Nil {
   gleeunit.main()
@@ -123,4 +124,34 @@ pub fn expiration_test() {
   let ev = Event(..parse(event_plain), tags: [["expiration", "100"]])
   assert event.is_expired(ev, 100)
   assert !event.is_expired(ev, 99)
+}
+
+pub fn client_ip_test() {
+  let peer = "10.0.0.1"
+  assert relay.client_ip([], peer) == peer
+  assert relay.client_ip([#("x-real-ip", "1.1.1.1")], peer) == "1.1.1.1"
+  assert relay.client_ip(
+      [#("x-real-ip", "1.1.1.1"), #("x-forwarded-for", " 2.2.2.2, 3.3.3.3")],
+      peer,
+    )
+    == "2.2.2.2"
+  assert relay.client_ip(
+      [
+        #("x-forwarded-for", "2.2.2.2"),
+        #("cf-connecting-ip", "240b:10::1"),
+      ],
+      peer,
+    )
+    == "240b:10::1"
+  assert relay.client_ip([#("cf-connecting-ip", "")], peer) == peer
+}
+
+pub fn truncate_test() {
+  assert relay.truncate("abc", 3) == "abc"
+  assert relay.truncate("abcd", 3) == "abc..."
+  // "日" is three bytes: never split it.
+  assert relay.truncate("a日本", 3) == "a..."
+  assert relay.truncate("a日本", 4) == "a日..."
+  assert string.byte_size(relay.truncate(string.repeat("x", 5000), 1024))
+    == 1027
 }
