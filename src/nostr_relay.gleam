@@ -10,6 +10,7 @@ import gleam/result
 import gleam/string
 import logging
 import mist.{type Connection, type ResponseData}
+import nostr_relay/auth
 import nostr_relay/config.{type Config}
 import nostr_relay/hub
 import nostr_relay/relay.{type Context, Context}
@@ -72,12 +73,28 @@ fn handle_request(
     True, _ ->
       mist.websocket(
         request: without_deflate(req),
-        on_init: fn(_conn) { relay.on_init(ctx) },
+        on_init: relay.on_init(ctx, relay_host(cfg, req), _),
         on_close: relay.on_close(ctx, _),
         handler: fn(state, msg, conn) { relay.handle(ctx, state, msg, conn) },
       )
     False, True -> nip11(cfg, req)
     False, False -> static(cfg, req)
+  }
+}
+
+/// Host expected in the NIP-42 `relay` tag: RELAY_URL if set, otherwise the
+/// host the client connected to.
+fn relay_host(cfg: Config, req: Request(Connection)) -> String {
+  case cfg.relay_url {
+    "" ->
+      request.get_header(req, "x-forwarded-host")
+      |> result.lazy_or(fn() { request.get_header(req, "host") })
+      |> result.map(fn(h) {
+        string.split(h, ",") |> list.first |> result.unwrap("")
+      })
+      |> result.unwrap("")
+      |> auth.relay_host
+    url -> auth.relay_host(url)
   }
 }
 

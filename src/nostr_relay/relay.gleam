@@ -1,4 +1,5 @@
-//// WebSocket protocol handling (NIP-01, NIP-09, NIP-40, NIP-45, NIP-70).
+//// WebSocket protocol handling (NIP-01, NIP-09, NIP-40, NIP-42, NIP-45,
+//// NIP-59, NIP-70).
 
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
@@ -13,6 +14,7 @@ import gleam/set
 import gleam/string
 import gleam/time/timestamp
 import mist
+import nostr_relay/auth
 import nostr_relay/config
 import nostr_relay/event.{type Event}
 import nostr_relay/filter.{type Filter}
@@ -26,7 +28,16 @@ pub type Context {
 }
 
 pub type State {
-  State(inbox: Subject(Event), subs: Dict(String, List(Filter)))
+  State(
+    inbox: Subject(Event),
+    subs: Dict(String, List(Filter)),
+    /// NIP-42 challenge sent to this connection.
+    challenge: String,
+    /// Host the client connected to, for the AUTH `relay` tag ("" if unknown).
+    host: String,
+    /// Pubkeys this connection has authenticated as.
+    authed: List(String),
+  )
 }
 
 pub fn now() -> Int {
@@ -37,11 +48,18 @@ pub fn now() -> Int {
 
 pub fn on_init(
   ctx: Context,
+  host: String,
+  conn: mist.WebsocketConnection,
 ) -> #(State, option.Option(process.Selector(Event))) {
   let inbox = process.new_subject()
   process.send(ctx.hub, hub.Register(inbox))
   let selector = process.new_selector() |> process.select(inbox)
-  #(State(inbox:, subs: dict.new()), Some(selector))
+  let challenge = auth.challenge()
+  send(conn, "[\"AUTH\"," <> json_util.quote(challenge) <> "]")
+  #(
+    State(inbox:, subs: dict.new(), challenge:, host:, authed: []),
+    Some(selector),
+  )
 }
 
 pub fn on_close(ctx: Context, state: State) -> Nil {
@@ -100,7 +118,7 @@ fn event_msg(sub_id: String, raw: String) -> String {
 }
 
 fn deliver(state: State, ev: Event, conn: mist.WebsocketConnection) -> Nil {
-  case event.is_expired(ev, now()) {
+  case event.is_expired(ev, now()) || !auth.visible(ev, state.authed) {
     True -> Nil
     False -> {
       let raw = event.to_json(ev)
@@ -134,16 +152,17 @@ fn handle_text(
         Ok([cmd, ..args]) ->
           case decode.run(cmd, decode.string), args {
             Ok("EVENT"), [ev] -> {
-              handle_event(ctx, ev, conn)
+              handle_event(ctx, state, ev, conn)
               state
             }
+            Ok("AUTH"), [ev] -> handle_auth(state, ev, conn)
             Ok("REQ"), [sub_id, ..filters] ->
               with_sub_id(sub_id, conn, state, fn(sub_id) {
                 handle_req(ctx, state, sub_id, filters, conn)
               })
             Ok("COUNT"), [sub_id, ..filters] ->
               with_sub_id(sub_id, conn, state, fn(sub_id) {
-                handle_count(ctx, sub_id, filters, conn)
+                handle_count(ctx, state, sub_id, filters, conn)
                 state
               })
             Ok("CLOSE"), [sub_id] ->
@@ -234,7 +253,13 @@ fn handle_req(
           case limit {
             0 -> Ok(seen)
             _ -> {
-              use rows <- result.map(store.query(ctx.db, f, ts, limit))
+              use rows <- result.map(store.query(
+                ctx.db,
+                f,
+                ts,
+                limit,
+                state.authed,
+              ))
               list.fold(rows, seen, fn(seen, raw) {
                 case set.contains(seen, raw) {
                   True -> seen
@@ -263,11 +288,15 @@ fn handle_req(
 
 fn handle_count(
   ctx: Context,
+  state: State,
   sub_id: String,
   raw_filters: List(Dynamic),
   conn: mist.WebsocketConnection,
 ) -> Nil {
-  case parse_filters(raw_filters) |> result.try(store.count(ctx.db, _, now())) {
+  case
+    parse_filters(raw_filters)
+    |> result.try(store.count(ctx.db, _, now(), state.authed))
+  {
     Ok(n) ->
       send(
         conn,
@@ -281,8 +310,38 @@ fn handle_count(
   }
 }
 
+fn handle_auth(
+  state: State,
+  data: Dynamic,
+  conn: mist.WebsocketConnection,
+) -> State {
+  case event.from_dynamic(data) {
+    Error(Nil) -> {
+      let id =
+        decode.run(data, decode.at(["id"], decode.string)) |> result.unwrap("")
+      send(conn, ok(id, False, "invalid: malformed auth event"))
+      state
+    }
+    Ok(ev) ->
+      case auth.verify(ev, state.challenge, state.host, now()) {
+        Ok(Nil) -> {
+          send(conn, ok(ev.id, True, ""))
+          case list.contains(state.authed, ev.pubkey) {
+            True -> state
+            False -> State(..state, authed: [ev.pubkey, ..state.authed])
+          }
+        }
+        Error(msg) -> {
+          send(conn, ok(ev.id, False, msg))
+          state
+        }
+      }
+  }
+}
+
 fn handle_event(
   ctx: Context,
+  state: State,
   data: Dynamic,
   conn: mist.WebsocketConnection,
 ) -> Nil {
@@ -293,14 +352,14 @@ fn handle_event(
       send(conn, ok(id, False, "invalid: malformed event"))
     }
     Ok(ev) ->
-      case accept(ctx, ev) {
+      case accept(ctx, state, ev) {
         Ok(msg) -> send(conn, ok(ev.id, True, msg))
         Error(msg) -> send(conn, ok(ev.id, False, msg))
       }
   }
 }
 
-fn accept(ctx: Context, ev: Event) -> Result(String, String) {
+fn accept(ctx: Context, state: State, ev: Event) -> Result(String, String) {
   let ts = now()
   use <- guard(
     list.length(ev.tags) > config.max_event_tags,
@@ -316,10 +375,10 @@ fn accept(ctx: Context, ev: Event) -> Result(String, String) {
   )
   use _ <- result.try(event.validate(ev))
   use <- guard(event.is_expired(ev, ts), "invalid: event has expired")
-  // NIP-70: without NIP-42 auth we cannot tell who is publishing.
+  // NIP-70: only the authenticated author may publish protected events.
   use <- guard(
-    event.has_tag(ev, "-"),
-    "auth-required: protected events are not accepted by this relay",
+    event.has_tag(ev, "-") && !list.contains(state.authed, ev.pubkey),
+    "auth-required: protected events must be published by their authenticated author",
   )
   case event.classify(ev.kind) {
     event.Ephemeral -> {

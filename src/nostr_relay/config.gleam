@@ -8,7 +8,7 @@ import gleam/result
 
 pub const version = "0.1.0"
 
-pub const supported_nips = [1, 9, 11, 40, 45, 70]
+pub const supported_nips = [1, 9, 11, 40, 42, 45, 59, 70]
 
 pub const max_message_length = 524_288
 
@@ -37,6 +37,8 @@ pub type Config {
     pubkey: String,
     contact: String,
     icon: String,
+    /// Public URL of the relay for NIP-42; the Host header is used if empty.
+    relay_url: String,
   )
 }
 
@@ -54,6 +56,7 @@ pub fn from_env() -> Config {
     pubkey: get("RELAY_PUBKEY", ""),
     contact: get("RELAY_CONTACT", ""),
     icon: get("RELAY_ICON", ""),
+    relay_url: get("RELAY_URL", ""),
   )
 }
 

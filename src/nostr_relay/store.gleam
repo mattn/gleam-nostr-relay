@@ -8,6 +8,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
+import nostr_relay/auth
 import nostr_relay/event.{type Event}
 import nostr_relay/filter.{type Filter}
 import pog
@@ -100,13 +101,23 @@ fn describe(err: pog.QueryError) -> String {
 
 fn is_deleted(tx: pog.Connection, ev: Event) -> Result(Bool, pog.QueryError) {
   pog.query(
-    "SELECT count(*) FROM event WHERE kind = 5 AND pubkey = $1 AND tagvalues && $2",
+    "SELECT count(*) FROM event
+     WHERE kind = 5 AND pubkey = ANY($1) AND tagvalues && $2",
   )
-  |> pog.parameter(pog.text(ev.pubkey))
+  |> pog.parameter(pog.array(pog.text, deleters(ev)))
   |> pog.parameter(pog.array(pog.text, ["e:" <> ev.id]))
   |> pog.returning(decode.at([0], decode.int))
   |> pog.execute(tx)
   |> result.map(fn(r) { r.rows != [0] })
+}
+
+/// Pubkeys whose deletion requests apply to the event: its author, and for
+/// a gift wrap also its recipients.
+fn deleters(ev: Event) -> List(String) {
+  case ev.kind {
+    1059 -> [ev.pubkey, ..auth.recipients(ev)]
+    _ -> [ev.pubkey]
+  }
 }
 
 fn insert(
@@ -187,7 +198,8 @@ fn replace(
 }
 
 /// Apply a NIP-09 deletion request: remove the referenced events that were
-/// published by the same author.
+/// published by the same author, and gift wraps addressed to the author
+/// (NIP-59). References to anything else are silently ignored.
 pub fn apply_deletion(db: pog.Connection, ev: Event) -> Result(Nil, String) {
   let ids =
     list.filter_map(ev.tags, fn(tag) {
@@ -215,10 +227,12 @@ pub fn apply_deletion(db: pog.Connection, ev: Event) -> Result(Nil, String) {
     [] -> Ok(Nil)
     _ ->
       pog.query(
-        "DELETE FROM event WHERE pubkey = $1 AND kind <> 5 AND id = ANY($2)",
+        "DELETE FROM event WHERE kind <> 5 AND id = ANY($2)
+         AND (pubkey = $1 OR (kind = 1059 AND tagvalues && $3))",
       )
       |> pog.parameter(pog.text(ev.pubkey))
       |> pog.parameter(pog.array(pog.text, ids))
+      |> pog.parameter(pog.array(pog.text, ["p:" <> ev.pubkey]))
       |> pog.execute(db)
       |> result.replace(Nil)
       |> result.map_error(describe)
@@ -265,13 +279,39 @@ fn add_list(
   }
 }
 
-fn where(f: Filter, now: Int, w: Where) -> Where {
+/// Whether a filter could match a gift wrap (NIP-59).
+pub fn may_match_gift_wrap(f: Filter) -> Bool {
+  case f.kinds {
+    None -> True
+    Some(kinds) -> list.any(kinds, auth.is_gift_wrap)
+  }
+}
+
+/// Hide gift wraps from everyone but their authenticated recipients, in SQL
+/// so that hidden events neither take `limit` slots nor show up in COUNT.
+fn restrict_gift_wraps(w: Where, f: Filter, authed: List(String)) -> Where {
+  case may_match_gift_wrap(f), authed {
+    False, _ -> w
+    True, [] -> Where(..w, clauses: [hidden_gift_wraps, ..w.clauses])
+    True, _ ->
+      add(
+        w,
+        fn(n) { "(" <> hidden_gift_wraps <> " OR tagvalues && " <> n <> ")" },
+        pog.array(pog.text, list.map(authed, fn(pk) { "p:" <> pk })),
+      )
+  }
+}
+
+const hidden_gift_wraps = "kind NOT IN (1059, 21059)"
+
+fn where(f: Filter, now: Int, authed: List(String), w: Where) -> Where {
   let w =
     add(
       w,
       fn(n) { "(expiration IS NULL OR expiration > " <> n <> ")" },
       pog.int(now),
     )
+  let w = restrict_gift_wraps(w, f, authed)
   let w = add_list(w, f.ids, fn(n) { "id = ANY(" <> n <> ")" }, pog.text)
   let w =
     add_list(w, f.authors, fn(n) { "pubkey = ANY(" <> n <> ")" }, pog.text)
@@ -309,8 +349,9 @@ pub fn query(
   f: Filter,
   now: Int,
   limit: Int,
+  authed: List(String),
 ) -> Result(List(String), String) {
-  let w = where(f, now, Where([], [], 1))
+  let w = where(f, now, authed, Where([], [], 1))
   pog.query(
     "SELECT raw FROM event WHERE "
     <> sql_where(w)
@@ -330,11 +371,12 @@ pub fn count(
   db: pog.Connection,
   filters: List(Filter),
   now: Int,
+  authed: List(String),
 ) -> Result(Int, String) {
   let #(w, parts) =
     list.fold(filters, #(Where([], [], 1), []), fn(acc, f) {
       let #(w, parts) = acc
-      let fw = where(f, now, Where([], w.params, w.next))
+      let fw = where(f, now, authed, Where([], w.params, w.next))
       #(fw, ["(" <> sql_where(fw) <> ")", ..parts])
     })
   pog.query(
