@@ -14,7 +14,7 @@ pub const max_message_length = 524_288
 
 pub const max_subscriptions = 20
 
-pub const max_filters = 10
+pub const max_filters = 32
 
 pub const max_limit = 500
 
