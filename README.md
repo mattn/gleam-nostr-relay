@@ -12,6 +12,7 @@ A [Nostr](https://github.com/nostr-protocol/nostr) relay written in [Gleam](http
 - NIP-01: Basic protocol (including replaceable, ephemeral and addressable events)
 - NIP-09: Event deletion
 - NIP-11: Relay information document
+- NIP-17: Private direct messages (gift wraps are only served to their authenticated recipients)
 - NIP-40: Expiration timestamp
 - NIP-45: Event counts
 - NIP-70: Protected events (rejected, since there is no NIP-42 auth)
