@@ -5,6 +5,7 @@ import gleam/int
 import gleam/json
 import gleam/list
 import gleam/result
+import gleam/string
 
 pub const version = "0.1.0"
 
@@ -37,6 +38,7 @@ pub type Config {
     pubkey: String,
     contact: String,
     icon: String,
+    countries: List(String),
     /// Public URL of the relay for NIP-42; the Host header is used if empty.
     relay_url: String,
   )
@@ -56,6 +58,10 @@ pub fn from_env() -> Config {
     pubkey: get("RELAY_PUBKEY", ""),
     contact: get("RELAY_CONTACT", ""),
     icon: get("RELAY_ICON", ""),
+    countries: get("RELAY_COUNTRIES", "JP")
+      |> string.split(",")
+      |> list.map(string.trim)
+      |> list.filter(fn(c) { c != "" }),
     relay_url: get("RELAY_URL", ""),
   )
 }
@@ -74,6 +80,7 @@ pub fn nip11(cfg: Config) -> String {
       ],
       optional,
       [
+        #("relay_countries", json.array(cfg.countries, json.string)),
         #("software", json.string("https://github.com/mattn/gleam-nostr-relay")),
         #("version", json.string(version)),
         #("supported_nips", json.array(supported_nips, json.int)),
