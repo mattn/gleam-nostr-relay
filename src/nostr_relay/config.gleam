@@ -8,7 +8,7 @@ import gleam/result
 
 pub const version = "0.1.0"
 
-pub const supported_nips = [1, 9, 11, 40, 42, 45, 59, 70]
+pub const supported_nips = [1, 9, 11, 17, 40, 42, 45, 59, 70]
 
 pub const max_message_length = 524_288
 
